@@ -11,11 +11,13 @@ Notes for running the BrowserOS neo agent platform from this checkout instead of
 5. [Build](#build)
 6. [Run](#run)
 7. [What comes from the installed app and what comes from source](#what-comes-from-the-installed-app-and-what-comes-from-source)
-8. [Letting agents choose a browser profile](#letting-agents-choose-a-browser-profile)
-9. [Connecting OMP (and other agents)](#connecting-omp-and-other-agents)
-10. [Limits and caveats](#limits-and-caveats)
-11. [Troubleshooting](#troubleshooting)
-12. [Where things are](#where-things-are)
+8. [Changes to the dev supervisor](#changes-to-the-dev-supervisor)
+9. [Copying profiles from the installed app](#copying-profiles-from-the-installed-app)
+10. [Letting agents choose a browser profile](#letting-agents-choose-a-browser-profile)
+11. [Connecting OMP (and other agents)](#connecting-omp-and-other-agents)
+12. [Limits and caveats](#limits-and-caveats)
+13. [Troubleshooting](#troubleshooting)
+14. [Where things are](#where-things-are)
 
 ## What BrowserOS is made of
 
@@ -84,13 +86,22 @@ Expected warnings, all harmless: `ld: __eh_frame section too large`, `ts-rs fail
 The easy way is the script in this folder:
 
 ```bash
-~/Projects/browseros/local/neo-dev.sh start    # waits until MCP answers on http://127.0.0.1:9200/mcp
+~/Projects/browseros/local/neo-dev.sh start            # waits until MCP answers on http://127.0.0.1:9200/mcp
 ~/Projects/browseros/local/neo-dev.sh status
 ~/Projects/browseros/local/neo-dev.sh logs
 ~/Projects/browseros/local/neo-dev.sh stop
+~/Projects/browseros/local/neo-dev.sh import-profiles  # copy the installed app's profiles (see below)
 ```
 
-It runs `CLAW_SERVER_ULTRAFAST=1 bun run dev:claw:watch` in the background and writes its log to `~/.browserclaw-dev/neo-dev.log`.
+`start` runs `bun run dev:claw:watch` in the background with three settings, and writes its log to `~/.browseros-neo-dev/neo-dev.log`:
+
+| Setting | Value | Effect |
+|---|---|---|
+| `CLAW_SERVER_ULTRAFAST=1` | | agents can choose a browser profile (see [below](#letting-agents-choose-a-browser-profile)) |
+| `BROWSEROS_DEV_PROFILE_DIR` | `~/.browseros-neo-dev/profile` | the browser profile is kept in your home folder, not in the temp folder macOS clears |
+| `BROWSEROS_DEV_BROWSER_BINARY` | `local/browser-real-keychain.sh` | the browser uses the real macOS Keychain, so logins and saved passwords copied from the installed app still work |
+
+The last two settings are not in upstream. They come from a small change to the dev supervisor in this fork, described in [Changes to the dev supervisor](#changes-to-the-dev-supervisor).
 
 What `dev:claw:watch` does:
 
@@ -104,7 +115,7 @@ There are two variants:
 | | `bun run dev:claw:watch` (used here) | `bun run dev:claw:watch:new` |
 |---|---|---|
 | Ports | fixed: CDP 9005, MCP server 9200, extension 9305 | random, 9000 to 9999 |
-| Browser profile | kept per checkout | new empty one each run |
+| Browser profile | kept per checkout (here: `~/.browseros-neo-dev/profile`) | new empty one each run |
 | neo state (sessions, settings) | `~/.browserclaw-dev` | new temp folder each run |
 | On start | kills whatever holds its ports and any browser using its profile | clears only its own server port |
 
@@ -115,14 +126,15 @@ The fixed variant is the one to point agents at, because the MCP URL stays the s
 The dev watcher starts the installed browser program with these flags (read from the running process):
 
 ```
---user-data-dir=<dev profile>          separate profile, not your real neo profile
---disable-browseros-server             the bundled server stays off
---disable-browseros-extensions         the bundled cockpit stays off
---use-mock-keychain --password-store=basic
+--user-data-dir=~/.browseros-neo-dev/profile   separate profile, not your real neo profile
+--disable-browseros-server                     the bundled server stays off
+--disable-browseros-extensions                 the bundled cockpit stays off
 --browseros-mcp-port=9200 --remote-debugging-port=9005 --browseros-extension-port=9305
 --browseros-product=browserclaw --browseros-dock-icon=dev
 --disable-sync --disable-background-networking --no-first-run ... (test-style flags from WXT's launcher)
 ```
+
+Upstream also passes `--use-mock-keychain --password-store=basic`. The wrapper `local/browser-real-keychain.sh` removes them, see below.
 
 **From the installed app** (`/Applications/BrowserOS neo.app`):
 
@@ -133,8 +145,7 @@ The dev watcher starts the installed browser program with these flags (read from
 
 - Its bundled MCP server (your build replaces it).
 - Its bundled extensions, including the cockpit (your build replaces it).
-- Your real profile: no logins, bookmarks or history from your everyday neo.
-- The macOS Keychain: a mock one is used, so saved passwords and cookies from the real profile could not be decrypted even if you pointed it at that profile.
+- Your real profile. The dev browser has its own profile folder; `import-profiles` fills it with a copy of the installed app's profiles. After that the two copies change separately.
 - Agent setup: dev mode never edits the MCP settings of Claude Code, Codex and others, and never installs neo's skill files into them. The Connect and Disconnect buttons in the cockpit are disabled.
 - Sync, Translate, phishing checks and other background Chromium network calls.
 
@@ -147,6 +158,44 @@ The dev watcher starts the installed browser program with these flags (read from
 So everything that makes it "neo" comes from source and can be changed. Only Chromium itself cannot be changed without the browser build.
 
 `.env.development` holds no analytics keys, so the server sends no usage events. The crash reporter above is the one exception.
+
+## Changes to the dev supervisor
+
+Upstream's dev setup has two properties that get in the way of using the source build day to day:
+
+1. **The browser profile lives in the system temp folder** (`/var/folders/.../T/browseros-dev-<checkout>-<hash>`). macOS deletes temp files that go unused for a few days, which loses every login made in the dev browser.
+2. **The browser runs with a mock Keychain.** web-ext, the launcher WXT uses, always adds `--use-mock-keychain` and `--password-store=basic` (they come from `chrome-launcher`'s default flags, which `web-ext` 9.4.0 adds without a way to turn them off). Chromium on macOS encrypts cookies and saved passwords with a key stored in the Keychain. With a mock Keychain it uses a different key, so a profile copied from the installed app opens signed out with unreadable passwords.
+
+The fork changes `packages/browseros-agent/tools/dev/cmd/watch.go` to read two optional environment variables. Without them, behaviour is exactly upstream's:
+
+| Variable | Used by | Effect |
+|---|---|---|
+| `BROWSEROS_DEV_PROFILE_DIR` | `dev:claw:watch` and `dev:watch` (ignored with `:new`) | browser profile folder to use instead of the temp-folder default |
+| `BROWSEROS_DEV_BROWSER_BINARY` | `dev:claw:watch` | browser program to launch instead of `/Applications/BrowserOS neo.app/...` |
+
+`local/browser-real-keychain.sh` is the program `neo-dev.sh` passes as `BROWSEROS_DEV_BROWSER_BINARY`. It drops the two Keychain flags and starts the installed browser with every other flag unchanged (`exec`, so it is the same process). The browser is the same signed app that created the Keychain entry, so macOS lets it read the key. If macOS ever asks whether "BrowserOS neo" may use its "Safe Storage" Keychain item, choose "Always Allow".
+
+## Copying profiles from the installed app
+
+```bash
+# 1. quit the installed BrowserOS neo (Cmd+Q); this stops agents using it
+# 2. stop the dev setup
+~/Projects/browseros/local/neo-dev.sh stop
+# 3. copy
+~/Projects/browseros/local/neo-dev.sh import-profiles
+# 4. start both again
+open -a "BrowserOS neo"
+~/Projects/browseros/local/neo-dev.sh start
+```
+
+What `import-profiles` does:
+
+- Refuses to run while the installed app or the dev setup is running. Chromium keeps its cookie and password databases open, and a copy of an open database can come out broken.
+- Moves an existing dev profile aside to `~/.browseros-neo-dev/profile.bak-<date>` rather than deleting it.
+- Copies `~/Library/Application Support/BrowserClaw` (the installed app's profile folder) to `~/.browseros-neo-dev/profile` with `rsync`, leaving out caches, crash data and lock files. Chromium rebuilds those.
+- Prints the profiles it copied. On this machine: `Default` ("Personal") and `Profile 1` ("maltego").
+
+After the copy, the dev browser has the same profiles, logins, cookies, saved passwords, bookmarks, history and extensions. The copies do not stay in step: a login made later in one browser does not appear in the other (sync is off in the dev browser). Run `import-profiles` again to refresh; it replaces the dev copy.
 
 ## Letting agents choose a browser profile
 
@@ -173,7 +222,7 @@ Checked on 2026-12-07: `browser_profiles list` returned `Your BrowserOS neo (loa
 
 Notes:
 
-- **The profiles are those of the dev browser, not your installed neo.** The dev browser starts with one profile. Add more with the profile menu in the dev browser window (the person icon at the top right), and sign in to each. Agents can then pick them by name.
+- **The profiles are those of the dev browser.** After `import-profiles` they match the installed app's (`Personal`, `maltego`). To add a profile, use the profile menu in the dev browser window (the person icon at the top right). Agents pick profiles by name.
 - **Ultrafast is a paid feature in the official app.** This switch exists for testing. The code is AGPL-3.0, so running a modified or debug build locally is allowed, but this is not the supported way to get the feature.
 - Ultrafast also turns on compiled skill flows (`run_skill`) and `pursue`. These use BrowserOS's hosted services and may not work without a plan.
 
@@ -203,7 +252,7 @@ claude mcp add -s user --transport http browseros-neo-dev http://127.0.0.1:9200/
 ## Limits and caveats
 
 - **It runs only while the dev watcher runs.** Nothing starts it at login. Run `neo-dev.sh start` after a reboot.
-- **The dev profile lives in the system temp folder** (`/var/folders/.../T/browseros-dev-browseros-<hash>`). macOS may delete temp files that have not been touched for a few days, which would lose logins made in the dev browser. The supervisor (`tools/dev/cmd/watch.go`) does not offer a setting to move it.
+- **Copied profiles drift apart.** See [Copying profiles from the installed app](#copying-profiles-from-the-installed-app).
 - **Debug build.** claw-server runs unoptimised. It is slower than the shipped server but fine for one person.
 - **Fixed-port mode kills whatever holds ports 9005, 9200 and 9305** when it starts.
 - **Updates:** `git pull` in the checkout, then restart. The installed browser must stay new enough for the server; if the app updates itself, check that `native BrowserOS` in the log still meets the server's minimums.
@@ -219,7 +268,9 @@ claude mcp add -s user --transport http browseros-neo-dev http://127.0.0.1:9200/
 | `profile_not_loaded` | Call `browser_profiles` with `action: "load"` first |
 | `no_profile_window` | Call `windows` with `action: "create"` after loading |
 | OMP still shows 25 tools after editing `mcp.json` | OMP's shared connection still holds the old URL; restart OMP |
-| `[server] Waiting for CDP...` for a long time | The browser did not start; check that `/Applications/BrowserOS neo.app` exists |
+| `[server] Waiting for CDP...` for a long time | The browser did not start; check that `/Applications/BrowserOS neo.app` exists and that `local/browser-real-keychain.sh` is executable |
+| Copied profile opens signed out | The browser ran with the mock Keychain: start through `neo-dev.sh`, not `bun run dev:claw:watch` directly |
+| `import-profiles` says to quit BrowserOS neo | The installed app is still running; quit it with Cmd+Q |
 
 ## Where things are
 
@@ -231,8 +282,11 @@ claude mcp add -s user --transport http browseros-neo-dev http://127.0.0.1:9200/
 | Cockpit source | `packages/browseros-agent/apps/claw-app` |
 | Profile gate | `apps/claw-server/src/app.rs` (`withheld_features`), `apps/claw-server/src/main.rs` (`CLAW_SERVER_ULTRAFAST`) |
 | Native version gates | `crates/browseros-core/src/capabilities.rs` |
-| Browser launch flags | `tools/dev/browser/args.go` |
+| Browser launch flags | `tools/dev/browser/args.go`, `apps/claw-app/web-ext.config.ts` |
+| Dev supervisor change | `tools/dev/cmd/watch.go` (`BROWSEROS_DEV_PROFILE_DIR`, `BROWSEROS_DEV_BROWSER_BINARY`) |
+| Dev browser profile | `~/.browseros-neo-dev/profile` |
+| Installed app's profile | `~/Library/Application Support/BrowserClaw` |
 | neo state (sessions, recordings, logs) | `~/.browserclaw-dev` |
-| Script log | `~/.browserclaw-dev/neo-dev.log` |
+| Script log | `~/.browseros-neo-dev/neo-dev.log` |
 | OMP MCP config | `~/.omp/agent/mcp.json` |
 | Upstream contributing guides | `CONTRIBUTING.md`, `packages/browseros-agent/CONTRIBUTING.md` |

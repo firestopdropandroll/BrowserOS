@@ -1,19 +1,27 @@
 #!/usr/bin/env bash
 # Start or stop the BrowserOS neo agent platform built from this checkout.
 #
-#   local/neo-dev.sh start    build if needed, launch, wait until MCP answers on :9200
-#   local/neo-dev.sh stop     stop the server, cockpit and dev browser
-#   local/neo-dev.sh status   show whether the MCP endpoint answers
-#   local/neo-dev.sh logs     follow the log
+#   local/neo-dev.sh start            launch, wait until MCP answers on :9200
+#   local/neo-dev.sh stop             stop the server, cockpit and dev browser
+#   local/neo-dev.sh status           show whether the MCP endpoint answers
+#   local/neo-dev.sh logs             follow the log
+#   local/neo-dev.sh import-profiles  copy the installed app's profiles into the dev profile
 #
-# CLAW_SERVER_ULTRAFAST=1 turns on profile choice for agents (browser_profiles,
-# browser_target). It only works in debug builds, which is what the dev watcher runs.
+# Settings used by start:
+#   CLAW_SERVER_ULTRAFAST=1       profile choice for agents (debug builds only)
+#   BROWSEROS_DEV_PROFILE_DIR     kept browser profile, outside the temp folder macOS clears
+#   BROWSEROS_DEV_BROWSER_BINARY  wrapper that keeps the real macOS Keychain, so copied
+#                                 logins and saved passwords still decrypt
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 AGENT="$REPO/packages/browseros-agent"
-LOG="$HOME/.browserclaw-dev/neo-dev.log"
+DEV_HOME="$HOME/.browseros-neo-dev"
+PROFILE="$DEV_HOME/profile"
+LOG="$DEV_HOME/neo-dev.log"
 MCP_URL="http://127.0.0.1:9200/mcp"
+APP_PROFILE="$HOME/Library/Application Support/BrowserClaw"
+APP_BINARY="/Applications/BrowserOS neo.app/Contents/MacOS/BrowserOS neo"
 
 answers() {
   curl -s -m 3 -o /dev/null -w '%{http_code}' -X POST "$MCP_URL" \
@@ -22,12 +30,20 @@ answers() {
     | grep -q '^200$'
 }
 
+# The installed app runs without --user-data-dir; dev and test browsers always pass one.
+installed_app_running() {
+  ps -axo command= | grep -F "$APP_BINARY" | grep -v -e '--user-data-dir' -e '--type=' -e grep >/dev/null
+}
+
 case "${1:-}" in
   start)
     if answers; then echo "already running: $MCP_URL"; exit 0; fi
-    mkdir -p "$(dirname "$LOG")"
+    mkdir -p "$PROFILE"
     cd "$AGENT"
-    CLAW_SERVER_ULTRAFAST=1 nohup bun run dev:claw:watch >"$LOG" 2>&1 &
+    CLAW_SERVER_ULTRAFAST=1 \
+      BROWSEROS_DEV_PROFILE_DIR="$PROFILE" \
+      BROWSEROS_DEV_BROWSER_BINARY="$REPO/local/browser-real-keychain.sh" \
+      nohup bun run dev:claw:watch >"$LOG" 2>&1 &
     echo "starting (log: $LOG); the first Rust build takes a few minutes"
     for _ in $(seq 120); do
       if answers; then echo "ready: $MCP_URL"; exit 0; fi
@@ -45,8 +61,35 @@ case "${1:-}" in
   logs)
     tail -f "$LOG"
     ;;
+  import-profiles)
+    # Copying a running browser's databases can produce torn copies, so both must be closed.
+    if installed_app_running; then
+      echo "quit BrowserOS neo first (Cmd+Q), then run this again" >&2
+      exit 1
+    fi
+    if answers; then
+      echo "stop the dev setup first: $0 stop" >&2
+      exit 1
+    fi
+    if [ -d "$PROFILE" ] && [ -n "$(ls -A "$PROFILE")" ]; then
+      backup="$PROFILE.bak-$(date +%Y-%m-%dT%H-%M-%S)"
+      mv "$PROFILE" "$backup"
+      echo "old dev profile kept at $backup"
+    fi
+    mkdir -p "$PROFILE"
+    # Caches, crash data and lock files are left out; Chromium rebuilds or recreates them.
+    rsync -a \
+      --exclude 'Singleton*' --exclude 'RunningChromeVersion' \
+      --exclude 'Crashpad' --exclude 'CrashpadMetrics*' --exclude 'BrowserMetrics*' \
+      --exclude 'Cache' --exclude 'Code Cache' --exclude 'GPUCache' --exclude 'DawnCache' \
+      --exclude 'GPUPersistentCache' --exclude 'GraphiteDawnCache' \
+      --exclude 'component_crx_cache' --exclude 'extensions_crx_cache' \
+      "$APP_PROFILE/" "$PROFILE/"
+    echo "copied $(du -sh "$PROFILE" | cut -f1) into $PROFILE"
+    jq -r '.profile.info_cache | to_entries[] | "  \(.key): \(.value.name)"' "$PROFILE/Local State"
+    ;;
   *)
-    echo "usage: $0 {start|stop|status|logs}" >&2
+    echo "usage: $0 {start|stop|status|logs|import-profiles}" >&2
     exit 2
     ;;
 esac

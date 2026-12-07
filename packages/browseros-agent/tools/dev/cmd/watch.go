@@ -85,6 +85,12 @@ func runWatch(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	// A kept profile outside the system temp folder, which macOS clears. --new ignores it.
+	if override := strings.TrimSpace(os.Getenv("BROWSEROS_DEV_PROFILE_DIR")); override != "" {
+		if userDataDir, err = filepath.Abs(expandTilde(override)); err != nil {
+			return fmt.Errorf("resolve BROWSEROS_DEV_PROFILE_DIR: %w", err)
+		}
+	}
 	stateKey, stateDir, err := resolveWatchProductStateDir(watchClaw, watchNew)
 	if err != nil {
 		return err
@@ -204,6 +210,11 @@ func runWatch(cmd *cobra.Command, args []string) error {
 	clawBinary := browser.BinaryResolution{}
 	if watchClaw {
 		clawBinary = browser.ResolveInstalledBinary(browser.ProductBrowserClaw)
+		// For example a wrapper that adjusts the launch flags web-ext adds.
+		if override := strings.TrimSpace(os.Getenv("BROWSEROS_DEV_BROWSER_BINARY")); override != "" {
+			clawBinary.Path = override
+			clawBinary.Fallback = false
+		}
 		logClawBrowserBinary(clawBinary)
 	}
 	env := buildWatchEnvWithResolvedState(p, userDataDir, watchClaw, clawBinary, stateKey, stateDir)
