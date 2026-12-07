@@ -100,8 +100,9 @@ The easy way is the script in this folder:
 | `CLAW_SERVER_ULTRAFAST=1` | | agents can choose a browser profile (see [below](#letting-agents-choose-a-browser-profile)) |
 | `BROWSEROS_DEV_PROFILE_DIR` | `~/.browseros-neo-dev/profile` | the browser profile is kept in your home folder, not in the temp folder macOS clears |
 | `BROWSEROS_DEV_BROWSER_BINARY` | `local/browser-real-keychain.sh` | the browser uses the real macOS Keychain, so logins and saved passwords copied from the installed app still work |
+| `CLAW_NATIVE_BROWSEROS_VERSION` | `CFBundleShortVersionString` of the installed app (0.52.1.1) | the supervisor normally reads the browser version from the app bundle around the binary; the wrapper sits outside any bundle, so without this the server reports `native_feature_unavailable` for profiles and passwords |
 
-The last two settings are not in upstream. They come from a small change to the dev supervisor in this fork, described in [Changes to the dev supervisor](#changes-to-the-dev-supervisor).
+`BROWSEROS_DEV_PROFILE_DIR` and `BROWSEROS_DEV_BROWSER_BINARY` are not in upstream. They come from a small change to the dev supervisor in this fork, described in [Changes to the dev supervisor](#changes-to-the-dev-supervisor).
 
 What `dev:claw:watch` does:
 
@@ -271,6 +272,8 @@ claude mcp add -s user --transport http browseros-neo-dev http://127.0.0.1:9200/
 | `[server] Waiting for CDP...` for a long time | The browser did not start; check that `/Applications/BrowserOS neo.app` exists and that `local/browser-real-keychain.sh` is executable |
 | Copied profile opens signed out | The browser ran with the mock Keychain: start through `neo-dev.sh`, not `bun run dev:claw:watch` directly |
 | `import-profiles` says to quit BrowserOS neo | The installed app is still running; quit it with Cmd+Q |
+| `import-profiles` fails with `rsync ... mkstempat ... No such file or directory` | The dev browser was still running and deleted files while they were copied. Older versions of `neo-dev.sh stop` returned before everything had exited; the current one waits. Run `neo-dev.sh stop`, then `import-profiles` again |
+| `native_feature_unavailable: ... BrowserOS version is unknown` | Started without `CLAW_NATIVE_BROWSEROS_VERSION`; start through `neo-dev.sh` |
 
 ## Where things are
 
